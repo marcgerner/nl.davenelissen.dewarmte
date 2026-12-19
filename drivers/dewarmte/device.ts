@@ -224,6 +224,12 @@ function formatLocalTime(date: Date, timeZone: string): string {
  */
 const BACKUP_SETTLE_TIME = '00:15';
 
+/**
+ * If yesterday's Element usage still cannot be fetched by this time of day,
+ * stop retrying and continue with today, so the kWh meter does not stand still.
+ */
+const BACKUP_GIVE_UP_TIME = '06:00';
+
 export type CopPeriod = 'day' | 'week' | 'month' | 'year';
 
 /** How long a week/month/year COP is reused before asking DeWarmte again. */
@@ -280,6 +286,11 @@ function normalizeProductType(productType: unknown): string {
 function isPompT(productType: unknown): boolean {
   const normalizedType = normalizeProductType(productType);
   return normalizedType === 'PT' || normalizedType === 'POMPT';
+}
+
+function isPompMP(productType: unknown): boolean {
+  const normalizedType = normalizeProductType(productType);
+  return normalizedType === 'MP' || normalizedType === 'POMPMP';
 }
 
 /**
@@ -708,7 +719,7 @@ class DeWarmteDevice extends Homey.Device {
   ): Promise<void> {
     // The Pomp T reports its electric heater as `gas_boiler`; that is what the
     // DeWarmte web app shows as the electric heater of a Pomp T. A Pomp MP
-    // only reports its Element in the top bar status.
+    // only reports its Element in the top bar status (passed for MP only).
     const active = status.is_element_on === true
       || topBarElementOn === true
       || (pompT && status.gas_boiler === true)
@@ -732,7 +743,7 @@ class DeWarmteDevice extends Homey.Device {
    * COP of today, exactly as the DeWarmte app shows it under Insights > Day.
    * A failure here never makes the device unavailable.
    */
-  private async updateDailyInsights(): Promise<void> {
+  private async updateDailyInsights(pompMP: boolean): Promise<void> {
     if (
       !this.hasCapability('measure_cop_today')
       || Date.now() - this.lastInsightsAt < INSIGHTS_INTERVAL_MS
@@ -781,7 +792,12 @@ class DeWarmteDevice extends Homey.Device {
       }
 
       await this.setCapabilityValueIfPresent('measure_backup_today', backupKwh);
-      await this.addBackupEnergy(startDate, insights.electric_backup_usage_sum);
+      // Only on the Pomp MP is it known that the live power is the compressor
+      // alone. On other pumps the Element might already be in it, and Homey
+      // Energy would count it twice.
+      if (pompMP) {
+        await this.addBackupEnergy(startDate, insights.electric_backup_usage_sum);
+      }
     } catch (err) {
       this.error(`Daily insights unavailable: ${getSafeErrorSummary(err)}`);
     }
@@ -814,11 +830,26 @@ class DeWarmteDevice extends Homey.Device {
       // what was still missing from yesterday plus everything of today.
       const timeZone = this.homey.clock.getTimezone();
 
-      if (formatLocalTime(new Date(), timeZone) < BACKUP_SETTLE_TIME) {
+      const localTime = formatLocalTime(new Date(), timeZone);
+
+      if (localTime < BACKUP_SETTLE_TIME) {
         return;
       }
 
-      addedKwh = todayKwh + await this.getRemainingBackupKwh(previous);
+      let remainingKwh = await this.getRemainingBackupKwh(previous);
+
+      if (remainingKwh === null) {
+        // Nothing has been added yet, so trying again later counts nothing
+        // twice. After BACKUP_GIVE_UP_TIME yesterday's rest is skipped.
+        if (localTime < BACKUP_GIVE_UP_TIME) {
+          return;
+        }
+
+        this.error(`Element usage of ${previous.date} skipped`);
+        remainingKwh = 0;
+      }
+
+      addedKwh = todayKwh + remainingKwh;
     }
 
     if (addedKwh > 0) {
@@ -837,10 +868,13 @@ class DeWarmteDevice extends Homey.Device {
     });
   }
 
-  /** Element kWh of an earlier day that was not yet added to the meter. */
+  /**
+   * Element kWh of an earlier day that was not yet added to the meter, or
+   * null when DeWarmte could not be asked.
+   */
   private async getRemainingBackupKwh(
     previous: { date: string; kwh: number },
-  ): Promise<number> {
+  ): Promise<number | null> {
     try {
       const insights = await this.getSession().getInsights(
         this.getProductId(),
@@ -854,7 +888,7 @@ class DeWarmteDevice extends Homey.Device {
         : 0;
     } catch (err) {
       this.error(`Element usage of ${previous.date} unavailable: ${getSafeErrorSummary(err)}`);
-      return 0;
+      return null;
     }
   }
 
@@ -984,6 +1018,7 @@ class DeWarmteDevice extends Homey.Device {
     const product = await this.getCurrentProduct();
     const productType = product.type || this.getSetting('model');
     const pompT = isPompT(productType);
+    const pompMP = isPompMP(productType);
     const waterHeater = isWaterHeater(productType);
     let topBarStatus: TopBarStatus | null = null;
 
@@ -1105,9 +1140,11 @@ class DeWarmteDevice extends Homey.Device {
     await this.updateElectricBackup(
       product.status,
       pompT,
-      topBarStatus?.is_element_on,
+      // The top bar status covers the whole account. Only a Pomp MP reports
+      // its Element there; on other pumps it could belong to another pump.
+      pompMP ? topBarStatus?.is_element_on : undefined,
     );
-    await this.updateDailyInsights();
+    await this.updateDailyInsights(pompMP);
 
     await this.triggerPumpStateFlowCards(
       previousPumpState,
