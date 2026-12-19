@@ -794,13 +794,38 @@ class DeWarmteDevice extends Homey.Device {
       await this.setCapabilityValueIfPresent('measure_backup_today', backupKwh);
       // Only on the Pomp MP is it known that the live power is the compressor
       // alone. On other pumps the Element might already be in it, and Homey
-      // Energy would count it twice.
-      if (pompMP) {
+      // Energy would count it twice. Once DeWarmte reports the Element in the
+      // live status, the live power includes it and this stops for good.
+      if (pompMP && this.getStoreValue('liveBackupPower') !== true) {
         await this.addBackupEnergy(startDate, insights.electric_backup_usage_sum);
       }
     } catch (err) {
       this.error(`Daily insights unavailable: ${getSafeErrorSummary(err)}`);
     }
+  }
+
+  /**
+   * On a Pomp MP, DeWarmte reads the Element power as watts while it is
+   * already kW, so `electric_backup_usage` stays 0 and the Element is missing
+   * from `electricity_consumption` (confirmed by DeWarmte, Dec 2026; a fix is
+   * planned). A value above 0 means the fix is live: from then on the live
+   * power counts the Element, and adding Insights kWh would count it twice.
+   * Stopping can at most miss the hour that Insights had not added yet.
+   */
+  private async detectLiveBackupPower(status: Product['status']): Promise<void> {
+    if (
+      this.getStoreValue('liveBackupPower') === true
+      || typeof status.electric_backup_usage !== 'number'
+      || !(status.electric_backup_usage > 0)
+    ) {
+      return;
+    }
+
+    this.log(
+      `DeWarmte Element power reported live (${status.electric_backup_usage}), `
+      + 'no longer adding Element kWh from Insights',
+    );
+    await this.setStoreValue('liveBackupPower', true);
   }
 
   /**
@@ -1144,6 +1169,9 @@ class DeWarmteDevice extends Homey.Device {
       // its Element there; on other pumps it could belong to another pump.
       pompMP ? topBarStatus?.is_element_on : undefined,
     );
+    if (pompMP) {
+      await this.detectLiveBackupPower(product.status);
+    }
     await this.updateDailyInsights(pompMP);
 
     await this.triggerPumpStateFlowCards(
